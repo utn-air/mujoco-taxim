@@ -1,6 +1,6 @@
 <mujoco model="touchtest">
   <compiler autolimits="true" eulerseq="xyz" angle="radian" meshdir="assets"/>
-  <include file="tacto_common.xml"/>
+  <include file="taxim_common.xml"/>
 
   <contact>
     <!-- enable all contacts between bodies childA and childB -->
