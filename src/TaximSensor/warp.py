@@ -1,0 +1,193 @@
+"""GPU-resident Taxim integration for batched MuJoCo Warp worlds."""
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+import warp as wp
+import mujoco
+
+import TaximSensor.Basics.params as pr
+from TaximSensor import SHARED_PRESSING_MM_MAX, TaximSensor
+
+
+def _contacts_per_finger(geom, dist, worldid, nacon, peg_geom, pad_geoms, nworld):
+    """Reduce Warp's shared contact buffer without reading its count on CPU."""
+    indices = torch.arange(geom.shape[0], device=geom.device)
+    valid = (indices < nacon.reshape(-1)[0]) & (worldid >= 0) & (worldid < nworld)
+    valid = valid & (dist < 0)
+    a, b = geom[:, 0], geom[:, 1]
+    pads = torch.as_tensor(pad_geoms, device=geom.device)
+    matched = ((a[:, None] == peg_geom) & (b[:, None] == pads)) | (
+        (b[:, None] == peg_geom) & (a[:, None] == pads)
+    )
+    counts = torch.zeros(
+        (nworld, len(pad_geoms)), dtype=torch.int32, device=geom.device
+    )
+    counts.scatter_add_(
+        0,
+        worldid.clamp(0, nworld - 1).long()[:, None].expand_as(matched),
+        (matched & valid[:, None]).to(torch.int32),
+    )
+    return counts > 0
+
+
+def _relative_transforms(site_pos, site_rot, geom_pos, geom_rot):
+    """Return sensor-to-geom transforms with translation in millimetres."""
+    sensor_t = site_rot.transpose(-1, -2)
+    rotation = sensor_t @ geom_rot[:, None]
+    translation = (sensor_t @ (geom_pos[:, None] - site_pos)[..., None])[..., 0] * 1000
+    transforms = torch.zeros(
+        (*site_pos.shape[:2], 4, 4), device=site_pos.device, dtype=torch.float32
+    )
+    transforms[..., :3, :3] = rotation
+    transforms[..., :3, 3] = translation
+    transforms[..., 3, 3] = 1
+    return transforms
+
+
+class WarpTaximSensor:
+    """Render a fixed single-geom object at multiple sites in Warp worlds.
+
+    Returns a float32 Torch tensor [world, finger, 3, height, width] on the
+    simulation GPU. Existing TaximSensor CPU and CUDA APIs are unchanged.
+    """
+
+    def __init__(
+        self,
+        model,
+        data,
+        *,
+        site_names,
+        pad_geom_names,
+        object_geom_name,
+        device,
+        image_size=(64, 64),
+        shadow=True,
+        batch_size=8,
+    ):
+        device = torch.device(device)
+        if device.type != "cuda":
+            raise ValueError("WarpTaximSensor requires a CUDA device")
+        if len(site_names) != len(pad_geom_names) or not site_names:
+            raise ValueError(
+                "site_names and pad_geom_names must have the same nonzero length"
+            )
+        self.device = device
+        if not isinstance(batch_size, int) or not 1 <= batch_size <= 65535:
+            raise ValueError("batch_size must be an integer between 1 and 65535")
+        self.batch_size = int(batch_size)
+        self.wp_data = data
+        self.nworld = int(data.nworld)
+        self.sites = [model.site(name).id for name in site_names]
+        self.pads = [model.geom(name).id for name in pad_geom_names]
+        self.peg = model.geom(object_geom_name).id
+        self.object_geom_name = object_geom_name
+        geom = model.geom(self.peg)
+        mesh_name = (
+            model.mesh(int(model.geom_dataid[self.peg])).name
+            if model.geom_type[self.peg] == mujoco.mjtGeom.mjGEOM_MESH
+            else ""
+        )
+        cpu_data = mujoco.MjData(model)
+        mujoco.mj_forward(model, cpu_data)
+        self.sensor = TaximSensor(
+            sensor_type="digit",
+            raster_backend="cuda",
+            cuda_device=device.index or 0,
+            resize=(96, 64),
+        )
+        if self.sensor.raster_backend != "cuda":
+            raise RuntimeError("Warp Taxim requires the CUDA raster backend")
+        self.sensor.add_geom_mujoco(
+            object_geom_name, model, cpu_data, mesh_name=mesh_name
+        )
+        self.backend = self.sensor._cuda_raster
+        self.backend.stream.synchronize()
+        self.image_size = tuple(image_size)
+        self.shadow = shadow
+        blank = np.ascontiguousarray(self.sensor.render_blank_taxim(shadow=shadow))
+        blank = (
+            torch.from_numpy(blank)
+            .to(device=device, dtype=torch.float32)
+            .permute(2, 0, 1)
+            / 255
+        )
+        self.blank = F.interpolate(
+            blank[None], size=self.image_size, mode="bilinear", align_corners=False
+        )[0]
+
+    def render(self):
+        """Render current contacts without copying per-step data through the host."""
+        caller = torch.cuda.current_stream(self.device)
+        wp_stream = wp.get_stream(str(self.device))
+        stream = torch.cuda.ExternalStream(wp_stream.cuda_stream, device=self.device)
+        stream.wait_stream(caller)
+        cp = self.backend.cp
+        self.backend.stream = cp.cuda.ExternalStream(wp_stream.cuda_stream)
+        with torch.cuda.stream(stream):
+            d = self.wp_data
+            geom = wp.to_torch(d.contact.geom)
+            contacts = _contacts_per_finger(
+                geom,
+                wp.to_torch(d.contact.dist),
+                wp.to_torch(d.contact.worldid),
+                wp.to_torch(d.nacon),
+                self.peg,
+                self.pads,
+                self.nworld,
+            )
+            transforms = _relative_transforms(
+                wp.to_torch(d.site_xpos)[:, self.sites],
+                wp.to_torch(d.site_xmat)[:, self.sites],
+                wp.to_torch(d.geom_xpos)[:, self.peg],
+                wp.to_torch(d.geom_xmat)[:, self.peg],
+            )
+            count = self.nworld * len(self.sites)
+            transforms = transforms.reshape(count, 4, 4)
+            outputs = torch.empty(
+                (count, 3, *self.image_size),
+                device=self.device,
+                dtype=torch.float32,
+            )
+            for start in range(0, count, self.batch_size):
+                stop = min(start + self.batch_size, count)
+                with self.backend.stream:
+                    transform = cp.from_dlpack(transforms[start:stop].contiguous())
+                img = self.backend.render_frames(
+                    self.object_geom_name,
+                    transform,
+                    bump_scale_mm=self.sensor.texture_bump_scale_mm,
+                    pressing_mm_max=SHARED_PRESSING_MM_MAX,
+                    flat_contact_curvature_mm=self.sensor.flat_contact_curvature_mm,
+                    flat_contact_slope_threshold=self.sensor.flat_contact_slope_threshold,
+                    contact_scale=pr.contact_scale,
+                    pyramid_kernel_sizes=tuple(pr.pyramid_kernel_size),
+                    final_kernel_size=pr.kernel_size,
+                    shadow=self.shadow,
+                    shadow_depth_min=self.sensor.shadow_depth[0],
+                    height_precision=pr.height_precision,
+                    direction_precision=pr.discritize_precision,
+                    shadow_step=pr.shadow_step,
+                    shadow_sigma=pr.sigma,
+                )
+                image = torch.from_dlpack(img)
+                image = torch.rot90(
+                    image.clamp(0, 255).round().to(torch.uint8), 1, (1, 2)
+                )
+                image = image[..., [2, 1, 0]].permute(0, 3, 1, 2).float() / 255
+                image = F.interpolate(
+                    image, size=(64, 96), mode="bilinear", align_corners=False
+                )
+                image = F.interpolate(
+                    image,
+                    size=self.image_size,
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                outputs[start:stop] = torch.where(
+                    contacts.reshape(count)[start:stop, None, None, None],
+                    image,
+                    self.blank,
+                )
+        caller.wait_stream(stream)
+        return outputs.reshape(self.nworld, len(self.sites), 3, *self.image_size)

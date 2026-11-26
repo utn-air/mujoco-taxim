@@ -22,6 +22,11 @@ extern "C" __global__ void simulate_pixels(
     int width,
     int bins
 ) {
+    const int batch_pixels = blockIdx.y * height * width;
+    height_map += batch_pixels;
+    gradient_direction += batch_pixels;
+    raw_image += batch_pixels * 3;
+    lit_image += batch_pixels * 3;
     const int idx = blockDim.x * blockIdx.x + threadIdx.x;
     const int pixel_count = height * width;
     if (idx >= pixel_count) {
@@ -94,6 +99,11 @@ extern "C" __global__ void cast_shadows(
     float direction_precision,
     float shadow_step
 ) {
+    const int batch_pixels = blockIdx.y * height * width;
+    shadow_boundary += batch_pixels;
+    contact_height += batch_pixels;
+    height_map += batch_pixels;
+    shadow_image += batch_pixels * 3;
     const int idx = blockDim.x * blockIdx.x + threadIdx.x;
     const int pixel_count = height * width;
     if (idx >= pixel_count || shadow_boundary[idx] == 0) {

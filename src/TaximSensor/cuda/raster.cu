@@ -37,6 +37,8 @@ extern "C" __global__ void transform_vertices(
     float half_width,
     float half_height
 ) {
+    transform += blockIdx.y * 16;
+    projected += blockIdx.y * vertex_count * 3;
     const int idx = blockDim.x * blockIdx.x + threadIdx.x;
     if (idx >= vertex_count) {
         return;
@@ -64,9 +66,12 @@ extern "C" __global__ void rasterize_faces(
     const int *faces,
     unsigned long long *winner,
     int face_count,
+    int vertex_count,
     int height,
     int width
 ) {
+    projected += blockIdx.y * vertex_count * 3;
+    winner += blockIdx.y * height * width;
     const unsigned int face_idx = blockIdx.x;
     if (face_idx >= (unsigned int)face_count) {
         return;
@@ -156,6 +161,10 @@ extern "C" __global__ void resolve_base(
     int pixel_count,
     float inv_pixmm
 ) {
+    winner += blockIdx.y * pixel_count;
+    zbuf += blockIdx.y * pixel_count;
+    height_map += blockIdx.y * pixel_count;
+    overlay += blockIdx.y * pixel_count;
     const int idx = blockDim.x * blockIdx.x + threadIdx.x;
     if (idx >= pixel_count) {
         return;
@@ -188,11 +197,20 @@ extern "C" __global__ void resolve_textured(
     unsigned char *displaced_valid,
     int height,
     int width,
+    int vertex_count,
     int texture_height,
     int texture_width,
     float bump_scale_mm,
     float inv_pixmm
 ) {
+    const int batch_pixels = blockIdx.y * height * width;
+    winner += batch_pixels;
+    projected += blockIdx.y * vertex_count * 3;
+    transform += blockIdx.y * 16;
+    zbuf += batch_pixels;
+    base_height += batch_pixels;
+    displaced_height += batch_pixels;
+    displaced_valid += batch_pixels;
     const int idx = blockDim.x * blockIdx.x + threadIdx.x;
     const int pixel_count = height * width;
     if (idx >= pixel_count) {
@@ -312,6 +330,12 @@ extern "C" __global__ void erode_and_merge(
     int height,
     int width
 ) {
+    const int batch_pixels = blockIdx.y * height * width;
+    base_height += batch_pixels;
+    displaced_height += batch_pixels;
+    displaced_valid += batch_pixels;
+    height_map += batch_pixels;
+    overlay += batch_pixels;
     const int idx = blockDim.x * blockIdx.x + threadIdx.x;
     const int pixel_count = height * width;
     if (idx >= pixel_count) {

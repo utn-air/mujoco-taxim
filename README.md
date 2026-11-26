@@ -118,6 +118,33 @@ object registration:
 print(sensor.get_raster_stats("object_geom"))
 ```
 
+### MuJoCo Warp integration
+
+`TaximSensor.warp.WarpTaximSensor` reads site poses, geom poses and contacts
+from batched MuJoCo Warp data and returns a GPU-resident Torch tensor. It
+requires PyTorch, Warp, CuPy and a CUDA device. The existing `TaximSensor`
+CPU and CUDA interfaces are unchanged.
+
+```python
+from TaximSensor.warp import WarpTaximSensor
+
+sensor = WarpTaximSensor(
+    model, warp_data,
+    site_names=["left_digit_pad", "right_digit_pad"],
+    pad_geom_names=["left_digit_pad", "right_digit_pad"],
+    object_geom_name="peg_0",
+    device="cuda:0",
+    batch_size=8,
+)
+images = sensor.render()  # [nworld, 2, 3, 64, 64], float32 RGB in [0, 1]
+```
+
+Geometry and calibration are uploaded once. Each call reads live Warp state
+without copying contact or pose data through the CPU. Rendering uses bounded
+chunks of `batch_size` world/finger images to limit GPU memory consumption;
+mesh and calibration data are shared. The Warp adapter supports one fixed
+object geom, and does not resample mesh assets across worlds.
+
 ## Operating System
 MuJoCo-Taxim has been tested on Ubuntu 22.04. Chances are, the package will work fine in almost any environment so long as it is capable of installing and running MuJoCo 3.
 

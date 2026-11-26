@@ -278,8 +278,11 @@ class CudaRasterBackend:
             asset = self.assets[name]
         except KeyError as exc:
             raise KeyError(f"CUDA raster object {name!r} has not been registered") from exc
-        transform_host = np.ascontiguousarray(sTo, dtype=np.float32)
-        if transform_host.shape != (4, 4):
+        if isinstance(sTo, cp.ndarray):
+            transform_input = cp.ascontiguousarray(sTo, dtype=cp.float32)
+        else:
+            transform_input = np.ascontiguousarray(sTo, dtype=np.float32)
+        if transform_input.shape != (4, 4):
             raise ValueError("sTo must have shape (4, 4)")
 
         events = [cp.cuda.Event() for _ in range(6)]
@@ -291,7 +294,10 @@ class CudaRasterBackend:
         ) // self._PIXEL_THREADS
 
         events[0].record(self.stream)
-        self.transform.set(transform_host, stream=self.stream)
+        if isinstance(transform_input, cp.ndarray):
+            cp.copyto(self.transform, transform_input)
+        else:
+            self.transform.set(transform_input, stream=self.stream)
         events[1].record(self.stream)
         if transform_blocks:
             self.transform_kernel(
@@ -320,6 +326,7 @@ class CudaRasterBackend:
                     asset.faces,
                     self.winner,
                     np.int32(len(asset.faces)),
+                    np.int32(len(asset.vertices_h)),
                     np.int32(self.height),
                     np.int32(self.width),
                 ),
@@ -346,6 +353,7 @@ class CudaRasterBackend:
                     self.displaced_valid,
                     np.int32(self.height),
                     np.int32(self.width),
+                    np.int32(len(asset.vertices_h)),
                     np.int32(texture_height),
                     np.int32(texture_width),
                     np.float32(bump_scale_mm),
@@ -445,6 +453,290 @@ class CudaRasterBackend:
         self._record_raster_timings(asset, events)
         return height_map, overlay, zbuf
 
+    def render_frames(
+        self,
+        name: str,
+        transforms: Any,
+        *,
+        bump_scale_mm: float,
+        pressing_mm_max: float,
+        flat_contact_curvature_mm: float,
+        flat_contact_slope_threshold: float,
+        contact_scale: float,
+        pyramid_kernel_sizes: tuple[int, ...],
+        final_kernel_size: int,
+        shadow: bool,
+        shadow_depth_min: float,
+        height_precision: float,
+        direction_precision: float,
+        shadow_step: float,
+        shadow_sigma: float,
+    ) -> Any:
+        """Render a bounded batch of transforms into device-resident BGR frames."""
+        if not self._frame_configured:
+            raise RuntimeError("CUDA frame pipeline has not been configured")
+        cp = self.cp
+        self.device.use()
+        with self.stream:
+            transforms = cp.ascontiguousarray(transforms, dtype=cp.float32)
+            if transforms.ndim != 3 or transforms.shape[1:] != (4, 4):
+                raise ValueError("transforms must have shape (batch, 4, 4)")
+            batch = transforms.shape[0]
+            if batch == 0:
+                return cp.empty((0, self.height, self.width, 3), dtype=cp.float32)
+            asset = self.assets[name]
+            h, w, p = self.height, self.width, self.pixel_count
+            vertices = len(asset.vertices_h)
+            blocks = (p + self._PIXEL_THREADS - 1) // self._PIXEL_THREADS
+            projected = cp.empty((batch, vertices, 3), dtype=cp.float32)
+            winner = cp.zeros((batch, h, w), dtype=cp.uint64)
+            zbuf = cp.empty((batch, h, w), dtype=cp.float32)
+            heights = cp.empty_like(zbuf)
+            overlay = cp.empty_like(zbuf)
+            if vertices:
+                self.transform_kernel(
+                    (
+                        (vertices + self._TRANSFORM_THREADS - 1)
+                        // self._TRANSFORM_THREADS,
+                        batch,
+                    ),
+                    (self._TRANSFORM_THREADS,),
+                    (
+                        asset.vertices_h,
+                        transforms,
+                        projected,
+                        np.int32(vertices),
+                        np.float32(1.0 / self.pixmm),
+                        np.float32(w * 0.5),
+                        np.float32(h * 0.5),
+                    ),
+                    stream=self.stream,
+                )
+            if len(asset.faces):
+                self.raster_kernel(
+                    (len(asset.faces), batch),
+                    (self._RASTER_THREADS,),
+                    (
+                        projected,
+                        asset.faces,
+                        winner,
+                        np.int32(len(asset.faces)),
+                        np.int32(vertices),
+                        np.int32(h),
+                        np.int32(w),
+                    ),
+                    stream=self.stream,
+                )
+            if asset.textured:
+                base = cp.empty_like(zbuf)
+                displaced = cp.empty_like(zbuf)
+                displaced_valid = cp.empty((batch, h, w), dtype=cp.uint8)
+                th, tw = asset.pseudo_height.shape
+                self.resolve_textured_kernel(
+                    (blocks, batch),
+                    (self._PIXEL_THREADS,),
+                    (
+                        winner,
+                        projected,
+                        asset.faces,
+                        asset.uv_tris,
+                        asset.normal_tris,
+                        asset.pseudo_height,
+                        transforms,
+                        zbuf,
+                        base,
+                        displaced,
+                        displaced_valid,
+                        np.int32(h),
+                        np.int32(w),
+                        np.int32(vertices),
+                        np.int32(th),
+                        np.int32(tw),
+                        np.float32(bump_scale_mm),
+                        np.float32(1.0 / self.pixmm),
+                    ),
+                    stream=self.stream,
+                )
+                self.merge_kernel(
+                    (blocks, batch),
+                    (self._PIXEL_THREADS,),
+                    (
+                        base,
+                        displaced,
+                        displaced_valid,
+                        heights,
+                        overlay,
+                        np.int32(h),
+                        np.int32(w),
+                    ),
+                    stream=self.stream,
+                )
+            else:
+                self.resolve_base_kernel(
+                    (blocks, batch),
+                    (self._PIXEL_THREADS,),
+                    (
+                        winner,
+                        zbuf,
+                        heights,
+                        overlay,
+                        np.int32(p),
+                        np.float32(1.0 / self.pixmm),
+                    ),
+                    stream=self.stream,
+                )
+
+            base = heights - overlay
+            pressing = cp.minimum(
+                np.float32(pressing_mm_max),
+                cp.maximum(np.float32(0), -cp.min(zbuf, axis=(1, 2), keepdims=True)),
+            )
+            pressing_pix = pressing / self.pixmm
+            gel = -self.gel_map[None] + (
+                self.max_gel_height
+                + cp.max(base, axis=(1, 2), keepdims=True)
+                - pressing_pix
+            )
+            contact = base > gel
+            deformed = cp.where(contact, heights, gel)
+            shadow_deformed = (
+                cp.where(contact, base, gel) if asset.textured else deformed
+            )
+            if flat_contact_curvature_mm > 0:
+                interior = (
+                    self.cuda_ndimage.minimum_filter(
+                        contact.astype(cp.uint8),
+                        size=(1, 3, 3),
+                        mode="constant",
+                        cval=0,
+                    )
+                    != 0
+                )
+                gy = self.cuda_ndimage.sobel(base, axis=1, mode="mirror") * np.float32(
+                    0.125
+                )
+                gx = self.cuda_ndimage.sobel(base, axis=2, mode="mirror") * np.float32(
+                    0.125
+                )
+                slope = cp.max(
+                    cp.where(interior, cp.hypot(gx, gy), np.float32(0)),
+                    axis=(1, 2),
+                    keepdims=True,
+                )
+                flat = cp.any(interior, axis=(1, 2), keepdims=True) & (
+                    slope <= np.float32(flat_contact_slope_threshold)
+                )
+                weight = cp.clip(
+                    (base - gel) / cp.maximum(pressing_pix, np.float32(1e-8)), 0, 1
+                )
+                weight = weight * weight * (np.float32(3) - np.float32(2) * weight)
+                cap = (
+                    weight
+                    * cp.minimum(np.float32(flat_contact_curvature_mm), pressing)
+                    / self.pixmm
+                )
+                deformed = cp.where(
+                    contact, heights + cp.where(flat, cap, np.float32(0)), gel
+                )
+                shadow_deformed = (
+                    cp.where(contact, base + cp.where(flat, cap, np.float32(0)), gel)
+                    if asset.textured else deformed
+                )
+
+            def blur(image, size, axes=(1, 2)):
+                kernel = self._gaussian_kernels.get(size)
+                if kernel is None:
+                    import cv2
+
+                    kernel = cp.asarray(
+                        cv2.getGaussianKernel(size, 0, cv2.CV_32F).reshape(-1)
+                    )
+                    self._gaussian_kernels[size] = kernel
+                result = self.cuda_ndimage.convolve1d(
+                    image, kernel, axis=axes[1], mode="mirror"
+                )
+                return self.cuda_ndimage.convolve1d(
+                    result, kernel, axis=axes[0], mode="mirror"
+                )
+
+            original = deformed.copy()
+            shadow_original = shadow_deformed.copy() if shadow and asset.textured else None
+            mask = (
+                (shadow_deformed - gel) > pressing_pix * np.float32(contact_scale)
+            ) & contact
+            for size in pyramid_kernel_sizes:
+                deformed = cp.where(mask, original, blur(deformed, int(size)))
+                if shadow and asset.textured:
+                    shadow_deformed = cp.where(
+                        mask, shadow_original, blur(shadow_deformed, int(size))
+                    )
+            deformed = blur(deformed, int(final_kernel_size))
+            if shadow:
+                shadow_deformed = (
+                    blur(shadow_deformed, int(final_kernel_size))
+                    if asset.textured else deformed
+                )
+            raw = cp.empty((batch, h, w, 3), dtype=cp.float32)
+            lit = cp.empty_like(raw)
+            direction = cp.empty((batch, h, w), dtype=cp.float32)
+            self.simulate_kernel(
+                (blocks, batch),
+                (self._PIXEL_THREADS,),
+                (
+                    deformed,
+                    self.calibration,
+                    self.background,
+                    direction,
+                    raw,
+                    lit,
+                    np.int32(h),
+                    np.int32(w),
+                    np.int32(self.bins),
+                ),
+                stream=self.stream,
+            )
+            if not shadow:
+                return lit
+            enlarged = self.cuda_ndimage.maximum_filter(
+                mask.astype(cp.uint8), size=(1, 9, 9), mode="constant", cval=0
+            )
+            boundary = (enlarged != 0) & ~mask
+            shadow_image = raw.copy()
+            self.shadow_kernel(
+                (blocks, batch),
+                (self._PIXEL_THREADS,),
+                (
+                    boundary,
+                    shadow_deformed - gel,
+                    shadow_deformed,
+                    self.shadow_fan_cosines,
+                    self.shadow_fan_sines,
+                    self.shadow_fan_lengths,
+                    self.shadow_profiles,
+                    self.shadow_profile_lengths,
+                    shadow_image,
+                    np.int32(h),
+                    np.int32(w),
+                    np.int32(self.shadow_direction_count),
+                    np.int32(self.shadow_height_count),
+                    np.int32(self.shadow_max_steps),
+                    np.int32(self.shadow_max_fans),
+                    np.float32(self.pixmm),
+                    np.float32(shadow_depth_min),
+                    np.float32(height_precision),
+                    np.float32(direction_precision),
+                    np.float32(shadow_step),
+                ),
+                stream=self.stream,
+            )
+            blurred = self.cuda_ndimage.gaussian_filter(
+                shadow_image,
+                sigma=(0, float(shadow_sigma), float(shadow_sigma), 0),
+                order=0,
+                mode="reflect",
+            )
+            return blur(blurred + self.background[None], int(final_kernel_size))
+
     def render_frame(
         self,
         name: str,
@@ -463,7 +755,8 @@ class CudaRasterBackend:
         direction_precision: float,
         shadow_step: float,
         shadow_sigma: float,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        device_output: bool = False,
+    ) -> Any:
         """Render one TAXIM frame without intermediate host transfers."""
         if not self._frame_configured:
             raise RuntimeError("CUDA frame pipeline has not been configured")
@@ -644,6 +937,9 @@ class CudaRasterBackend:
                     shadow_blurred + self.background, int(final_kernel_size)
                 )
             stage_events[3].record(self.stream)
+
+        if device_output:
+            return output_image
 
         download_start = perf_counter()
         with self.stream:
