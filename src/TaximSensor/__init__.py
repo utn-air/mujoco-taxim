@@ -146,6 +146,7 @@ class TaximSensor(object):
         # the final RGB output keyed by background index and shadow setting so
         # switching backgrounds selects the matching cached reference image.
         self._blank_taxim_cache: dict[tuple[int, bool], np.ndarray] = {}
+        self._blank_taxim_raw_cache: dict[tuple[int, bool], np.ndarray] = {}
         self.saved=False 
         # polytable
         calib_data = f"{sensor_type}/polycalib.npz"
@@ -553,31 +554,34 @@ class TaximSensor(object):
         # for gelsight OFR, bgr_to_rgb(sim_img); for Digit, not needed for some reason 
         return bgr_to_rgb(sim_img), hm_return, pcn
     
-    def render_blank_taxim(self, shadow=True):
-        """Render or retrieve the static no-contact image for the active background.
+    def _blank_taxim_raw(self, shadow=True):
+        """Return the pre-rotation, pre-noise blank frame for this background."""
+        cache_key = (self.bg_index, bool(shadow))
+        if cache_key not in self._blank_taxim_raw_cache:
+            height_map = np.zeros((psp.h, psp.w))
+            contact_mask = height_map > self.gel_map
+            contact_height = np.zeros((psp.h, psp.w))
+            sim_img, shadow_sim_img = self.simulating(
+                height_map, contact_mask, contact_height, shadow=shadow
+            )
+            self._blank_taxim_raw_cache[cache_key] = (
+                shadow_sim_img if shadow else sim_img
+            )
+        return self._blank_taxim_raw_cache[cache_key]
 
-        The result only changes when ``bg_index`` or ``shadow`` changes; it
-        does not depend on the current MuJoCo state.  Cache the post-rotation,
-        post-resize RGB image so repeated requests avoid the rendering path.
-        A copy is returned to keep callers from mutating the cached reference.
-        """
+    def render_blank_taxim(self, shadow=True):
+        """Return the static, processed no-contact RGB image for this background."""
         cache_key = (self.bg_index, bool(shadow))
         cached_image = self._blank_taxim_cache.get(cache_key)
         if cached_image is not None:
             return cached_image.copy()
 
-        gel_map = self.gel_map
-        height_map = np.zeros((psp.h, psp.w))
-        press_depth = 0.0
-        contact_mask = height_map > gel_map
-        # heightMap, contact_mask, contact_height = Core.deformApprox(press_depth, height_map, gel_map, contact_mask)
-        heightMap = np.zeros((psp.h, psp.w))
-        contact_height = np.zeros((psp.h, psp.w))
-        sim_img, shadow_sim_img = self.simulating(heightMap, contact_mask, contact_height, shadow=shadow)
-        sim_img = sim_img if not shadow else shadow_sim_img
-        sim_img  = cv2.rotate(np.clip(np.rint(sim_img), 0, 255).astype(np.uint8), cv2.ROTATE_90_COUNTERCLOCKWISE)
+        sim_img = self._blank_taxim_raw(shadow)
+        sim_img = cv2.rotate(
+            np.clip(np.rint(sim_img), 0, 255).astype(np.uint8),
+            cv2.ROTATE_90_COUNTERCLOCKWISE,
+        )
         sim_img = cv2.resize(sim_img, self.resize) if self.resize is not None else sim_img
-
         rendered_image = bgr_to_rgb(sim_img)
         self._blank_taxim_cache[cache_key] = rendered_image
         return rendered_image.copy()
@@ -638,7 +642,7 @@ class TaximSensor(object):
         debug_contact_mask = np.zeros((psp.h, psp.w), dtype=bool)
 
         if len(bodies_in_contact) == 0:
-            sim_img = self.bg_proc.astype(np.float32)
+            sim_img = self._blank_taxim_raw(shadow)
             hm_return = np.zeros((psp.h, psp.w))
             pcn = np.array([])
             gt_height_map = np.zeros((psp.h, psp.w))

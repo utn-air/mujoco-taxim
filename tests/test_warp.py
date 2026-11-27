@@ -30,7 +30,7 @@ def test_relative_transforms_are_sensor_local_and_millimetres():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
-def test_warp_render_matches_cpu_bridge():
+def test_warp_render_matches_single_frame_cuda():
     import mujoco
     import mujoco_warp as mjw
     import numpy as np
@@ -129,3 +129,104 @@ def test_warp_render_matches_cpu_bridge():
             np.testing.assert_allclose(
                 renderer.backend.cp.asnumpy(batched), individual, atol=0.05, rtol=1e-4
             )
+
+
+def test_regular_no_contact_uses_processed_blank():
+    import mujoco
+    import numpy as np
+    from TaximSensor import TaximSensor
+
+    model = mujoco.MjModel.from_xml_string('''
+      <mujoco><worldbody>
+        <body name="pad"><geom name="pad_geom" type="box" size=".02 .02 .005"/>
+          <site name="pad_site" pos="0 0 .005" quat="0 1 0 0"/>
+        </body>
+        <body name="peg" pos="0 0 .1"><freejoint/>
+          <geom name="peg_geom" type="box" size=".008 .007 .01" mass=".1"/>
+        </body>
+      </worldbody></mujoco>''')
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    sensor = TaximSensor(sensor_type="digit", raster_backend="cpu", resize=(96, 64))
+    sensor.add_camera_mujoco("pad_site", model, data)
+    sensor.set_sensor_pad_geom("pad_geom")
+    sensor.add_geom_mujoco("peg_geom", model, data, mesh_name="")
+    for shadow in (False, True):
+        image, _, _ = sensor.render_taxim(
+            model, data, shadow=shadow, get_depth=False, img_noise_sigma=0,
+            visualize=False, cycle_bg=False,
+        )
+        np.testing.assert_array_equal(image, sensor.render_blank_taxim(shadow))
+    noisy, _, _ = sensor.render_taxim(
+        model, data, shadow=True, get_depth=False, img_noise_sigma=5,
+        visualize=False, cycle_bg=False,
+    )
+    assert np.any(noisy != sensor.render_blank_taxim(True))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_warp_compacts_contacts_and_selected_worlds():
+    import mujoco
+    import mujoco_warp as mjw
+    import warp as wp
+    from TaximSensor.warp import WarpTaximSensor
+
+    model = mujoco.MjModel.from_xml_string('''
+      <mujoco><worldbody>
+        <body name="pad"><geom name="pad_geom" type="box" size=".02 .02 .005"/>
+          <site name="pad_site" pos="0 0 .005" quat="0 1 0 0"/>
+        </body>
+        <body name="pad2" pos=".05 0 0"><geom name="pad_geom2" type="box" size=".02 .02 .005"/>
+          <site name="pad_site2" pos="0 0 .005" quat="0 1 0 0"/>
+        </body>
+        <body name="peg" pos="0 0 .013"><freejoint/>
+          <geom name="peg_geom" type="box" size=".008 .007 .01" mass=".1"/>
+        </body>
+      </worldbody></mujoco>''')
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    wp.init()
+    with wp.ScopedDevice("cuda:0"):
+        wm = mjw.put_model(model)
+        wd = mjw.put_data(model, data, nworld=4)
+        qpos = wp.to_torch(wd.qpos)
+        qpos[:, 2] = torch.tensor([.013, .05, .014, .05], device="cuda")
+        qpos[2, 0] = .05
+        torch.cuda.synchronize()
+        mjw.forward(wm, wd)
+        sensor = WarpTaximSensor(
+            model, wd, site_names=["pad_site", "pad_site2"],
+            pad_geom_names=["pad_geom", "pad_geom2"], object_geom_name="peg_geom",
+            device="cuda:0", image_size=(64, 96), shadow=False, batch_size=2,
+        )
+        calls = []
+        original = sensor.backend.render_frames
+
+        def count_frames(name, transforms, **kwargs):
+            calls.append(len(transforms))
+            return original(name, transforms, **kwargs)
+
+        sensor.backend.render_frames = count_frames
+        all_images = sensor.render()
+        assert calls == [2]
+        blank = sensor.blank
+        torch.testing.assert_close(all_images[1], blank.expand(2, -1, -1, -1))
+        torch.testing.assert_close(all_images[3], blank.expand(2, -1, -1, -1))
+        torch.testing.assert_close(all_images[0, 1], blank)
+        torch.testing.assert_close(all_images[2, 0], blank)
+        assert torch.any(all_images[0, 0] != blank)
+        assert torch.any(all_images[2, 1] != blank)
+
+        calls.clear()
+        selected = sensor.render(world_mask=torch.tensor([False, True, True, False], device="cuda"))
+        assert calls == [1]
+        torch.testing.assert_close(selected[2], all_images[2])
+        for i in (0, 1, 3):
+            torch.testing.assert_close(selected[i], blank.expand(2, -1, -1, -1))
+
+        calls.clear()
+        none = sensor.render(world_mask=torch.zeros(4, device="cuda", dtype=torch.bool))
+        assert not calls
+        torch.testing.assert_close(none, blank.expand(4, 2, -1, -1, -1))
+        with pytest.raises(ValueError, match="world_mask"):
+            sensor.render(world_mask=torch.ones(3, device="cuda", dtype=torch.bool))

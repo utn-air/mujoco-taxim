@@ -140,10 +140,15 @@ images = sensor.render()  # [nworld, 2, 3, 64, 64], float32 RGB in [0, 1]
 ```
 
 Geometry and calibration are uploaded once. Each call reads live Warp state
-without copying contact or pose data through the CPU. Rendering uses bounded
-chunks of `batch_size` world/finger images to limit GPU memory consumption;
-mesh and calibration data are shared. The Warp adapter supports one fixed
-object geom, and does not resample mesh assets across worlds.
+without copying contact or pose arrays through the CPU. Only sensors with
+penetrating contact are rendered, in bounded chunks of `batch_size` images;
+other sensors receive the processed blank image. The active-frame compaction
+synchronizes the GPU with the host to determine how many frames to render.
+Pass a boolean `world_mask` to `render(world_mask=...)` to restrict rendering
+to selected worlds; unselected worlds receive blank images. Mesh and calibration
+data are shared. The Warp adapter supports one fixed object geom and does not
+resample mesh assets across worlds. Call MuJoCo Warp forward after changing
+simulation state when current derived poses and contacts are needed.
 
 ## Operating System
 MuJoCo-Taxim has been tested on Ubuntu 22.04. Chances are, the package will work fine in almost any environment so long as it is capable of installing and running MuJoCo 3.

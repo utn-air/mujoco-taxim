@@ -82,7 +82,6 @@ class WarpTaximSensor:
         self.pads = [model.geom(name).id for name in pad_geom_names]
         self.peg = model.geom(object_geom_name).id
         self.object_geom_name = object_geom_name
-        geom = model.geom(self.peg)
         mesh_name = (
             model.mesh(int(model.geom_dataid[self.peg])).name
             if model.geom_type[self.peg] == mujoco.mjtGeom.mjGEOM_MESH
@@ -116,8 +115,13 @@ class WarpTaximSensor:
             blank[None], size=self.image_size, mode="bilinear", align_corners=False
         )[0]
 
-    def render(self):
-        """Render current contacts without copying per-step data through the host."""
+    def render(self, world_mask=None):
+        """Render contacting sensors, optionally restricted to selected worlds.
+
+        Non-selected and non-contacting sensors contain the blank image. Selecting
+        active frames uses a device-to-host synchronization for the compacted
+        count, but never copies poses or contacts to the host.
+        """
         caller = torch.cuda.current_stream(self.device)
         wp_stream = wp.get_stream(str(self.device))
         stream = torch.cuda.ExternalStream(wp_stream.cuda_stream, device=self.device)
@@ -136,6 +140,14 @@ class WarpTaximSensor:
                 self.pads,
                 self.nworld,
             )
+            if world_mask is not None:
+                world_mask = torch.as_tensor(
+                    world_mask, device=self.device, dtype=torch.bool
+                )
+                if world_mask.shape != (self.nworld,):
+                    raise ValueError(f"world_mask must have shape ({self.nworld},)")
+                contacts = contacts & world_mask[:, None]
+            active = torch.nonzero(contacts.reshape(-1), as_tuple=True)[0]
             transforms = _relative_transforms(
                 wp.to_torch(d.site_xpos)[:, self.sites],
                 wp.to_torch(d.site_xmat)[:, self.sites],
@@ -144,15 +156,11 @@ class WarpTaximSensor:
             )
             count = self.nworld * len(self.sites)
             transforms = transforms.reshape(count, 4, 4)
-            outputs = torch.empty(
-                (count, 3, *self.image_size),
-                device=self.device,
-                dtype=torch.float32,
-            )
-            for start in range(0, count, self.batch_size):
-                stop = min(start + self.batch_size, count)
+            outputs = self.blank.expand(count, -1, -1, -1).clone()
+            for start in range(0, active.numel(), self.batch_size):
+                indices = active[start : start + self.batch_size]
                 with self.backend.stream:
-                    transform = cp.from_dlpack(transforms[start:stop].contiguous())
+                    transform = cp.from_dlpack(transforms.index_select(0, indices))
                 img = self.backend.render_frames(
                     self.object_geom_name,
                     transform,
@@ -184,10 +192,7 @@ class WarpTaximSensor:
                     mode="bilinear",
                     align_corners=False,
                 )
-                outputs[start:stop] = torch.where(
-                    contacts.reshape(count)[start:stop, None, None, None],
-                    image,
-                    self.blank,
-                )
+                outputs.index_copy_(0, indices, image)
         caller.wait_stream(stream)
+        outputs.record_stream(caller)
         return outputs.reshape(self.nworld, len(self.sites), 3, *self.image_size)
