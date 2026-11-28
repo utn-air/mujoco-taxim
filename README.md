@@ -150,6 +150,18 @@ data are shared. The Warp adapter supports one fixed object geom and does not
 resample mesh assets across worlds. Call MuJoCo Warp forward after changing
 simulation state when current derived poses and contacts are needed.
 
+The Warp adapter can render contact frames on a lower internal grid by passing
+`render_resolution=(240, 320)` or `(120, 160)` (height, width); the default
+is the native `(480, 640)`. The processed blank remains the native blank.
+The background and gel map are bilinearly resampled, lighting polynomials are
+mapped to the new pixel coordinates, and the pixel size, blur supports, and
+shadow distances are adjusted. Calibration is derived in memory; the source
+files are unchanged. Rendering at lower resolution is an approximation:
+contact edges and shadows can differ, so compare images for the intended task.
+This option applies only to `WarpTaximSensor`; the regular CPU and single-frame
+CUDA interfaces retain the native grid. The Warp adapter does not expose
+normal-map textures or per-sensor calibration.
+
 ## Operating System
 MuJoCo-Taxim has been tested on Ubuntu 22.04. Chances are, the package will work fine in almost any environment so long as it is capable of installing and running MuJoCo 3.
 

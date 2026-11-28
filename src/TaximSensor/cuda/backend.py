@@ -471,6 +471,7 @@ class CudaRasterBackend:
         direction_precision: float,
         shadow_step: float,
         shadow_sigma: float,
+        shadow_boundary_size: int = 9,
     ) -> Any:
         """Render a bounded batch of transforms into device-resident BGR frames."""
         if not self._frame_configured:
@@ -698,7 +699,10 @@ class CudaRasterBackend:
             if not shadow:
                 return lit
             enlarged = self.cuda_ndimage.maximum_filter(
-                mask.astype(cp.uint8), size=(1, 9, 9), mode="constant", cval=0
+                mask.astype(cp.uint8),
+                size=(1, shadow_boundary_size, shadow_boundary_size),
+                mode="constant",
+                cval=0,
             )
             boundary = (enlarged != 0) & ~mask
             shadow_image = raw.copy()

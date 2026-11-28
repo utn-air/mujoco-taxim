@@ -8,6 +8,13 @@ import mujoco
 
 import TaximSensor.Basics.params as pr
 from TaximSensor import SHARED_PRESSING_MM_MAX, TaximSensor
+from TaximSensor.Basics import sensorParams as psp
+from TaximSensor.resolution import (
+    rescale_image,
+    rescale_polynomial,
+    resolution_scale,
+    scaled_kernel_size,
+)
 
 
 def _contacts_per_finger(geom, dist, worldid, nacon, peg_geom, pad_geoms, nworld):
@@ -64,6 +71,7 @@ class WarpTaximSensor:
         image_size=(64, 64),
         shadow=True,
         batch_size=8,
+        render_resolution=(480, 640),
     ):
         device = torch.device(device)
         if device.type != "cuda":
@@ -73,6 +81,7 @@ class WarpTaximSensor:
                 "site_names and pad_geom_names must have the same nonzero length"
             )
         self.device = device
+        self.render_resolution, self.render_scale = resolution_scale(render_resolution)
         if not isinstance(batch_size, int) or not 1 <= batch_size <= 65535:
             raise ValueError("batch_size must be an integer between 1 and 65535")
         self.batch_size = int(batch_size)
@@ -102,6 +111,38 @@ class WarpTaximSensor:
         )
         self.backend = self.sensor._cuda_raster
         self.backend.stream.synchronize()
+        if self.render_scale != 1:
+            # Keep the native sensor for calibration and its processed blank;
+            # contact frames use a separate, lower-resolution CUDA backend.
+            from TaximSensor.cuda import CudaRasterBackend
+
+            native = self.sensor
+            scale = self.render_scale
+            self.backend = CudaRasterBackend(
+                height=self.render_resolution[0],
+                width=self.render_resolution[1],
+                pixmm=psp.pixmm * scale,
+                device=device.index or 0,
+            )
+            self.backend.configure_frame_pipeline(
+                gel_map=rescale_image(
+                    native.gel_map, self.render_resolution, height_units=True
+                ),
+                background=rescale_image(native.bg_proc, self.render_resolution),
+                grad_r=rescale_polynomial(native.calib_data.grad_r, scale),
+                grad_g=rescale_polynomial(native.calib_data.grad_g, scale),
+                grad_b=rescale_polynomial(native.calib_data.grad_b, scale),
+                shadow_directions=native.direction,
+                shadow_table=native.shadowTable,
+                fan_angle=pr.fan_angle,
+                fan_precision=pr.fan_precision,
+            )
+            self.backend.register_object(
+                object_geom_name,
+                native.obj_raster_vertices_h[object_geom_name],
+                native.obj_raster_faces[object_geom_name],
+            )
+            self.backend.stream.synchronize()
         self.image_size = tuple(image_size)
         self.shadow = shadow
         blank = np.ascontiguousarray(self.sensor.render_blank_taxim(shadow=shadow))
@@ -169,14 +210,20 @@ class WarpTaximSensor:
                     flat_contact_curvature_mm=self.sensor.flat_contact_curvature_mm,
                     flat_contact_slope_threshold=self.sensor.flat_contact_slope_threshold,
                     contact_scale=pr.contact_scale,
-                    pyramid_kernel_sizes=tuple(pr.pyramid_kernel_size),
-                    final_kernel_size=pr.kernel_size,
+                    pyramid_kernel_sizes=tuple(
+                        scaled_kernel_size(size, self.render_scale)
+                        for size in pr.pyramid_kernel_size
+                    ),
+                    final_kernel_size=scaled_kernel_size(
+                        pr.kernel_size, self.render_scale
+                    ),
                     shadow=self.shadow,
                     shadow_depth_min=self.sensor.shadow_depth[0],
                     height_precision=pr.height_precision,
                     direction_precision=pr.discritize_precision,
-                    shadow_step=pr.shadow_step,
-                    shadow_sigma=pr.sigma,
+                    shadow_step=pr.shadow_step / self.render_scale,
+                    shadow_sigma=pr.sigma / self.render_scale,
+                    shadow_boundary_size=scaled_kernel_size(9, self.render_scale),
                 )
                 image = torch.from_dlpack(img)
                 image = torch.rot90(
