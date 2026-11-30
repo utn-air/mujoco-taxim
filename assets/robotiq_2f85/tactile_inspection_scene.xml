@@ -6,10 +6,10 @@
     <light pos="0 -0.2 0.4" dir="0 0.4 -1"/>
     <!-- Small mocap spheres initially overlap the center of each sensing pad.
          Move them in the viewer to inspect the active taxels. -->
-    <body name="left_tactile_probe" mocap="true" pos="-0.03617 0 0.16395">
+    <body name="left_tactile_probe" mocap="true" pos="-0.037483 0 0.16395">
       <geom name="left_tactile_probe_geom" type="sphere" size="0.003" rgba="1 0.25 0 1"/>
     </body>
-    <body name="right_tactile_probe" mocap="true" pos="0.03617 0 0.16395">
+    <body name="right_tactile_probe" mocap="true" pos="0.037483 0 0.16395">
       <geom name="right_tactile_probe_geom" type="sphere" size="0.003" rgba="1 0.25 0 1"/>
     </body>
   </worldbody>
