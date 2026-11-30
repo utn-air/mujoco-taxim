@@ -18,7 +18,7 @@
     <!-- <mesh name="tongue" file="digit_adapter.stl"/> -->
     <mesh name="tongue" file="digit_finger_decimated.stl"/>
     <mesh name="tongue_base" file="digit_finger_holder.stl"/>
-    <mesh name="digit_pad" file="digit_pad.stl"/>
+    <mesh name="digit_pad" file="digit_pad_flat.stl"/>
     <mesh name="digit_body" file="digit_body.stl"/>
   </asset>
 
