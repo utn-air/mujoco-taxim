@@ -6,11 +6,13 @@
     <light pos="0 -0.2 0.4" dir="0 0.4 -1"/>
     <!-- Small mocap spheres initially overlap the center of each sensing pad.
          They are hidden in geom group 4; enable group 4 to select or inspect them. -->
-    <body name="left_tactile_probe" mocap="true" pos="-0.037483 0 0.16222">
-      <geom name="left_tactile_probe_geom" type="sphere" size="0.003" group="4" rgba="1 0.25 0 0.3"/>
+    <body name="left_tactile_probe" mocap="true" pos="-0.027483 0 0.16222">
+      <!-- <geom name="left_tactile_probe_geom" type="sphere" size="0.003" group="4" rgba="1 0.25 0 0.3"/> -->
+      <geom name="left_tactile_probe_geom" type="box" size="0.003 0.003 0.006" group="1" rgba="1 0.25 0 0.3"/>
     </body>
-    <body name="right_tactile_probe" mocap="true" pos="0.037485 0 0.16222">
-      <geom name="right_tactile_probe_geom" type="sphere" size="0.003" group="4" rgba="1 0.25 0 0.3"/>
+    <body name="right_tactile_probe" mocap="true" pos="0.027485 0 0.16222">
+      <!-- <geom name="right_tactile_probe_geom" type="sphere" size="0.003" group="4" rgba="1 0.25 0 0.3"/> -->
+      <geom name="right_tactile_probe_geom" type="box" size="0.003 0.003 0.006" group="1" rgba="1 0.25 0 0.3"/>
     </body>
   </worldbody>
 </mujoco>
