@@ -20,7 +20,7 @@
     <mesh name="tongue_base" file="digit_finger_holder.stl"/>
     <mesh name="digit_pad" file="digit_pad_flat.stl"/>
     <mesh name="digit_body" file="digit_body.stl"/>
-    <!-- 16 x 22 taxels, covering roughly 17 x 23 mm of each DIGIT pad.
+    <!-- 16 x 22 taxels, covering roughly 15 x 19 mm of each DIGIT pad.
          The built-in plate is at local z=-1; scale.z sets a 1 mm offset. -->
     <mesh name="digit_tactile_grid" builtin="plate" params="16 22" scale="0.008 0.010 0.001"/>
   </asset>
