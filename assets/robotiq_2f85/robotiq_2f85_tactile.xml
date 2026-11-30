@@ -22,7 +22,7 @@
     <mesh name="digit_body" file="digit_body.stl"/>
     <!-- 16 x 22 taxels, covering roughly 17 x 23 mm of each DIGIT pad.
          The built-in plate is at local z=-1; scale.z sets a 1 mm offset. -->
-    <mesh name="digit_tactile_grid" builtin="plate" params="16 22" scale="0.009 0.012 0.001"/>
+    <mesh name="digit_tactile_grid" builtin="plate" params="16 22" scale="0.008 0.010 0.001"/>
   </asset>
 
   <default>
@@ -107,7 +107,7 @@
             <geom class="collision" name="left_digit_pad" pos="0 0 0" quat="1 0 0 0" type="mesh"  mesh="digit_pad"/>
             <!-- Flat pad face is at local x=0.01882272 m; local +z points toward the grasp. -->
             <geom name="left_digit_tactile_surface" type="mesh" mesh="digit_tactile_grid"
-                  pos="0.01982272 0 0.017234" quat="0.5 0.5 0.5 0.5"
+                  pos="0.01982272 0 0.0155" quat="0.5 0.5 0.5 0.5"
                   contype="0" conaffinity="0" mass="0" group="1" rgba="0 0.9 1 0.75"/>
             <geom class="visual" pos="0 0 0" quat="1 0 0 0" rgba="0.149 0.149 0.149 1" type="mesh"  mesh="digit_body"/>
             <!-- <geom class="collision" pos="0 0 0" quat="1 0 0 0" type="mesh"  mesh="digit_body"/> -->
@@ -158,7 +158,7 @@
             <geom class="collision" name="right_digit_pad" pos="0 0 0" quat="1 0 0 0" type="mesh"  mesh="digit_pad"/>
             <!-- Flat pad face is at local x=0.01882272 m; local +z points toward the grasp. -->
             <geom name="right_digit_tactile_surface" type="mesh" mesh="digit_tactile_grid"
-                  pos="0.01982272 0 0.017234" quat="0.5 0.5 0.5 0.5"
+                  pos="0.01982272 0 0.0155" quat="0.5 0.5 0.5 0.5"
                   contype="0" conaffinity="0" mass="0" group="1" rgba="0 0.9 1 0.75"/>
             <geom class="visual" pos="0 0 0" quat="1 0 0 0" rgba="0.149 0.149 0.149 1" type="mesh"  mesh="digit_body"/>
             <!-- <geom class="collision" pos="0 0 0" quat="1 0 0 0" type="mesh"  mesh="digit_body"/> -->
